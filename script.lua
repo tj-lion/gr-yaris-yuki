@@ -22,6 +22,11 @@ local SLIP_START  = 0.03   -- пробуксовка переда относит
 local SLIP_FULL   = 0.10   -- ... и полностью замыкает
 local LAG_ON      = 0.06   -- с, постоянная времени включения
 local LAG_OFF     = 0.03   -- с, выключения
+local BRAKE_CAP   = 150    -- Нм, предел муфты на тормозе, чтобы не мешать ABS
+local SYNC_RATE   = 700    -- Нм/с, рост предела после тормоза, пока задние колёса отстают от передних
+local SYNC_FAST   = 5000   -- Нм/с, то же при полном газе или когда внутреннее колесо уже раскрутилось
+local SYNC_SLIP   = 0.02   -- отставание зада от переда, ниже которого оси считаются выровненными
+local SYNC_INNER  = 0.92   -- медленное заднее колесо к быстрому: выше этого оно уже раскрутилось
 local REAR_BIAS   = 0.30   -- блокировка заднего Torsen (доля момента), TBR около 1.86
 local REAR_PRELOAD = 10    -- Нм
 -- iMT: подгазовка на понижении, пока выжато сцепление
@@ -40,13 +45,14 @@ local wheelInertia = ac.INIConfig.carData(car.index, 'tyres.ini'):get('REAR', 'A
 ---------------------------------------------------------------- состояние
 local mode, lastExtraB = 0, car.extraB
 local cap, iC, iD = 0, 0, 0
+local syncCap = CAP_MAX                           -- временный предел муфты после торможения
 local logT, tyreT = 0, 0
 local drivenGear, imtTarget = 1, 0                -- передача, на которой ехали; цель iMT
 local speedLimiter, limiterStart = 227, 225
 
 local function clamp(x, a, b) return x < a and a or (x > b and b or x) end
 
-local function resetState() cap, iC, iD, drivenGear, imtTarget = 0, 0, 0, 1, 0 end
+local function resetState() syncCap = CAP_MAX; cap, iC, iD, drivenGear, imtTarget = 0, 0, 0, 1, 0 end
 
 -- Фрикцион: момент, гасящий скольжение за несколько шагов, но не больше limit.
 -- Пропорциональная часть + накопленная, поэтому замкнутая муфта держит момент без проскальзывания.
@@ -146,7 +152,18 @@ function script.update(dt)
     target = target + (CAP_MAX - target) * k
   end
   if pedal < 0.05 and car.speedKmh < 3 then target = 60 end   -- на месте муфта почти отпущена
-  if data.brake > 0.05 then target = math.min(target, 150) end   -- не мешать ABS
+  -- На тормозе муфта почти отпущена. После него зажимается плавно, пока подторможенные задние колёса
+  -- не догонят передние: иначе рывок на зад до 1100 Нм. Колёса выровнялись: обычная работа
+  if data.brake > 0.05 then
+    syncCap = BRAKE_CAP
+  elseif syncCap < CAP_MAX then
+    local lag = (wFront * REAR_OVERDRIVE - wRear) / math.max(math.abs(wFront), 10)
+    local wMin, wMax = math.min(w[2].angularSpeed, w[3].angularSpeed), math.max(w[2].angularSpeed, w[3].angularSpeed, 1)
+    -- газ и раскрутившееся колесо ускоряют зажатие, чтобы перед не сорвался в пробуксовку
+    local rate = wMin / wMax > SYNC_INNER and SYNC_FAST or SYNC_RATE + (SYNC_FAST - SYNC_RATE) * clamp(pedal, 0, 1)
+    syncCap = lag < SYNC_SLIP and CAP_MAX or math.min(syncCap + rate * dt, CAP_MAX)
+  end
+  target = math.min(target, syncCap)
   target = clamp(target, 0, CAP_MAX)
   cap = cap + (target - cap) * (1 - math.exp(-dt / (target > cap and LAG_ON or LAG_OFF)))
   if data.handbrake > 0.05 then cap, iC = 0, 0 end               -- ручник размыкает муфту
