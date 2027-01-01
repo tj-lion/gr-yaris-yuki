@@ -33,6 +33,9 @@ local REAR_PRELOAD = 10    -- Нм
 local IMT_MAX_RPM = 7000   -- выше не раскручивать (отсечка 7200)
 local IMT_RATE    = 12000  -- об/мин за секунду, скорость набора оборотов
 local IMT_HOLD    = 0.80   -- сцепление, с которого передача считается включённой (1 = отпущено)
+-- Задний стабилизатор: пункт REAR_BAR в сетапе. 0 сток (21 мм), 1-3 положения Whiteline BTR102Z.
+-- Прибавка к стоку по данным самого Whiteline: +115, +155, +200 %
+local REAR_BAR    = { [0] = 1, 2.15, 2.55, 3.00 }
 local LOG_CSV     = true   -- строки GRFOUR в логе CSP для проверки; после настройки поставить false
 
 ---------------------------------------------------------------- данные машины
@@ -42,7 +45,13 @@ for i = 1, 6 do ratios[i + 1] = drv:get('GEARS', 'GEAR_' .. i, 1) end
 local final = drv:get('GEARS', 'FINAL', 3.941)
 local wheelInertia = ac.INIConfig.carData(car.index, 'tyres.ini'):get('REAR', 'ANGULAR_INERTIA', 1.5)
 
+local susp = ac.INIConfig.carData(car.index, 'suspensions.ini')
+local barFront, barRear = susp:get('ARB', 'FRONT', 22200), susp:get('ARB', 'REAR', 12300)
+local okBar, barItem = pcall(ac.getScriptSetupValue, 'REAR_BAR')
+if not okBar then barItem = nil end
+
 ---------------------------------------------------------------- состояние
+local barPos                                      -- включённое положение заднего стабилизатора
 local mode, lastExtraB = 0, car.extraB
 local cap, iC, iD = 0, 0, 0
 local syncCap = CAP_MAX                           -- временный предел муфты после торможения
@@ -112,6 +121,15 @@ local function logDynamics(data, pedal)
     data.ffb, car.ffbPure, car.ffbFinal, w[0].mz, w[1].mz))
 end
 
+local function updateRearBar(data)
+  local pos = clamp(math.floor((barItem and barItem.value or 0) + 0.5), 0, 3)
+  local k = barRear * REAR_BAR[pos]
+  if pos == barPos and math.abs(data.antirollBarRear - k) < 1 then return end
+  ac.setAntirollBars(barFront, k)
+  if pos ~= barPos then ac.log(string.format('GRBAR,%d,%.0f,%.0f', pos, barFront, k)) end
+  barPos = pos
+end
+
 function script.reset() resetState() end
 
 function script.update(dt)
@@ -124,6 +142,8 @@ function script.update(dt)
     ac.setMessage('Mode', MODES[mode].name)
   end
   data.controllerInputs[0] = mode
+  local okArb, err = pcall(updateRearBar, data)    -- ошибка в меню не должна останавливать привод
+  if not okArb then ac.debug('ARB error', tostring(err)) end
 
   if dt <= 0 then return end
 
